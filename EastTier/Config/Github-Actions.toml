@@ -10,7 +10,10 @@ udp_whitelist = []
 port_forward = []
 
 [[peer]]
-uri = "tcp://sh.vomiku.com:7910"
+uri = "wss://sh.vomiku.com:7912"
+
+[[peer]]
+uri = "tcp://39.108.52.138:11010"
 
 [flags]
 default_protocol = "tcp"
