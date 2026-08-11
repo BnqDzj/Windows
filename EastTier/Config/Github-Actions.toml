@@ -13,7 +13,7 @@ port_forward = []
 uri = "wss://sh.vomiku.com:7912"
 
 [[peer]]
-uri = "tcp://39.108.52.138:11010"
+uri = "quic://161.33.207.13:51012"
 
 [flags]
 default_protocol = "tcp"
