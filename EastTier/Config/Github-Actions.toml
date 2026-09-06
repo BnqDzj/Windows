@@ -13,7 +13,7 @@ port_forward = []
 uri = "wss://sh.vomiku.com:7912"
 
 [[peer]]
-uri = "quic://161.33.207.13:51012"
+uri = "wss://et-hk.clickor.click:11012"
 
 [flags]
 default_protocol = "tcp"
