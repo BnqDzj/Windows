@@ -3,33 +3,76 @@ on:
   workflow_dispatch:
     inputs:
       Windows-Runners:
-        description: 'Comma-separated Windows runner labels'
         required: true
         default: 'windows-latest'
+      EasyTier-Channel:
+        required: true
+        type: choice
+        default: stable
+        options:
+          - stable
+          - prerelease
+          - nightly
 
 jobs:
   Prepare:
     runs-on: ubuntu-latest
     outputs:
-      easytier_version: ${{ steps.get-easytier-version.outputs.version }}
+      easytier_tag: ${{ steps.get-easytier-release.outputs.tag }}
+      easytier_version: ${{ steps.get-easytier-release.outputs.version }}
+      easytier_asset: ${{ steps.get-easytier-release.outputs.asset }}
       matrix: ${{ steps.build-runner-matrix.outputs.matrix }}
       has-runners: ${{ steps.build-runner-matrix.outputs.has-runners }}
     steps:
-      - name: Get EasyTier Latest Version
-        id: get-easytier-version
+      - name: Resolve EasyTier Release
+        id: get-easytier-release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ github.event.inputs['EasyTier-Channel'] }}
         run: |
-          tag_name=$(gh release list -R EasyTier/EasyTier --limit 1 --json tagName --jq '.[0].tagName')
-          version=$(printf '%s' "$tag_name" | sed -E 's/^v//')
+          set -euo pipefail
+          channel="${CHANNEL:-stable}"
 
-          if [ -z "$version" ]; then
-            echo "Failed to resolve EasyTier release version" >&2
+          case "$channel" in
+            nightly)
+              tag_name=$(gh release list -R EasyTier/EasyTier --limit 100 --exclude-drafts \
+                --json tagName \
+                --jq '[.[] | select(.tagName | test("nightly";"i"))][0].tagName // empty')
+              ;;
+            prerelease)
+              tag_name=$(gh release list -R EasyTier/EasyTier --limit 100 --exclude-drafts \
+                --json tagName,publishedAt \
+                --jq '[.[] | select((.tagName | test("^[vV]?[0-9]+[.][0-9]+[.][0-9]+")) and (.tagName | test("nightly";"i") | not))] | sort_by(.publishedAt) | reverse | .[0].tagName // empty')
+              ;;
+            *)
+              tag_name=$(gh release list -R EasyTier/EasyTier --limit 100 \
+                --exclude-drafts --exclude-pre-releases \
+                --json tagName,publishedAt \
+                --jq '[.[] | select(.tagName | test("^[vV]?[0-9]+[.][0-9]+[.][0-9]+"))] | sort_by(.publishedAt) | reverse | .[0].tagName // empty')
+              ;;
+          esac
+
+          if [ -z "$tag_name" ]; then
+            echo "Failed to resolve an EasyTier release for channel: $channel" >&2
             exit 1
           fi
 
+          asset_name=$(gh release view "$tag_name" -R EasyTier/EasyTier --json assets \
+            --jq '[.assets[].name | select(test("^easytier-windows-x86_64-.*[.]zip$";"i"))][0] // empty')
+
+          if [ -z "$asset_name" ]; then
+            echo "No Windows x86_64 zip asset found for tag: $tag_name" >&2
+            exit 1
+          fi
+
+          version=$(printf '%s' "$tag_name" | sed -E 's/^[vV]//')
+
+          echo "tag=$tag_name" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "asset=$asset_name" >> "$GITHUB_OUTPUT"
+          echo "Resolved: channel=$channel tag=$tag_name asset=$asset_name"
+
       - name: Build Windows Runner Matrix
         id: build-runner-matrix
         shell: bash
@@ -72,12 +115,15 @@ jobs:
         uses: actions/checkout@main
 
       - name: Download and Extract EasyTier
+        shell: pwsh
         env:
-          easytier_version: ${{ needs.Prepare.outputs.easytier_version }}
+          EASYTIER_TAG: ${{ needs.Prepare.outputs.easytier_tag }}
+          EASYTIER_ASSET: ${{ needs.Prepare.outputs.easytier_asset }}
         run: |
-          Invoke-WebRequest https://github.com/EasyTier/EasyTier/releases/download/v${{ env.easytier_version }}/easytier-windows-x86_64-v${{ env.easytier_version }}.zip -OutFile EasyTier.zip
+          $url = "https://github.com/EasyTier/EasyTier/releases/download/${env:EASYTIER_TAG}/${env:EASYTIER_ASSET}"
+          Invoke-WebRequest -Uri $url -OutFile EasyTier.zip -ErrorAction Stop
           Expand-Archive -Path EasyTier.zip -DestinationPath .\EasyTier -Force
-          Remove-Item -Path "EasyTier.zip"
+          Remove-Item EasyTier.zip -ErrorAction SilentlyContinue
 
       - name: Configure Remote Desktop
         run: |
@@ -86,43 +132,41 @@ jobs:
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1
 
       - name: Set Administrator Password
-        run: |
-          $securePassword = ConvertTo-SecureString "${{ secrets.RDP_PASSWORD }}" -AsPlainText -Force
-          Set-LocalUser -Name "runneradmin" -Password $securePassword
+        shell: pwsh
         env:
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $securePassword = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          Set-LocalUser -Name "runneradmin" -Password $securePassword
 
       - name: Start EasyTier Tunnel
         continue-on-error: true
         shell: pwsh
         run: |
-          $configPath = Join-Path $env:GITHUB_WORKSPACE 'EastTier\Config\Github-Actions.toml'
+          # zip 顶层目录名随 tag 变化，动态定位
+          $core = Get-ChildItem -LiteralPath .\EasyTier -Recurse -Filter easytier-core.exe -File |
+                  Select-Object -First 1
+          if (-not $core) { throw 'easytier-core.exe not found after extraction' }
 
+          $configPath = Join-Path $env:GITHUB_WORKSPACE 'EasyTier\Config\Github-Actions.toml'
           if (-not (Test-Path -LiteralPath $configPath)) {
             throw "EasyTier config not found: $configPath"
           }
 
           function Redact-IpAddress([string]$line) {
-            if ($null -eq $line) {
-              return ''
-            }
-
+            if ($null -eq $line) { return '' }
             $line = [regex]::Replace($line, '(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)', '[PRIVACY]')
             $line = [regex]::Replace($line, '(?i)(?<![0-9a-f:])(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}(?![0-9a-f:])', '[PRIVACY]')
             return $line
           }
 
-          & .\EasyTier\easytier-windows-x86_64\easytier-core.exe `
+          & $core.FullName `
             -c "$configPath" `
-            --network-name "${{ secrets.EASYTIER_NETWORK_NAME }}" `
-            --network-secret "${{ secrets.EASYTIER_NETWORK_SECRET }}" 2>&1 |
-            ForEach-Object {
-              Write-Host (Redact-IpAddress $_.ToString())
-            }
+            --network-name $env:EASYTIER_NETWORK_NAME `
+            --network-secret $env:EASYTIER_NETWORK_SECRET 2>&1 |
+            ForEach-Object { Write-Host (Redact-IpAddress $_.ToString()) }
 
-          if ($LASTEXITCODE -ne 0) {
-            throw "EasyTier exited with code $LASTEXITCODE"
-          }
+          if ($LASTEXITCODE -ne 0) { throw "EasyTier exited with code $LASTEXITCODE" }
         env:
           EASYTIER_NETWORK_NAME: ${{ secrets.EASYTIER_NETWORK_NAME }}
           EASYTIER_NETWORK_SECRET: ${{ secrets.EASYTIER_NETWORK_SECRET }}
